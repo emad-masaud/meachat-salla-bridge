@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "meachat-salla-bridge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-16",
+  "observability": {
+    "enabled": true
+  },
+  "kv_namespaces": [
+    {
+      "binding": "SALLA_KV",
+      "id": "bb1cfe600819496585a2730b5682ed43"
+    }
+  ]
+}
