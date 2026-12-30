@@ -1,5 +1,15 @@
 export interface Env {
   SALLA_KV: KVNamespace;
+  EMAIL?: {
+    send: (msg: {
+      from: string | { email: string; name?: string };
+      to: string | string[];
+      subject: string;
+      html?: string;
+      text?: string;
+      replyTo?: string;
+    }) => Promise<{ messageId?: string }>;
+  };
   SALLA_WEBHOOK_SECRET?: string;
   ADMIN_VIEW_KEY?: string;
   // 3 dedicated MeaChat WhatsApp Webhook Workflows
@@ -8,10 +18,12 @@ export interface Env {
   MEACHAT_ABANDONED_CART_WEBHOOK_URL?: string;
   // Legacy fallback secret (used only for order events, never for abandoned cart)
   MEACHAT_ORDER_WEBHOOK_URL?: string;
-  // Automated Welcome Email (Resend API or custom webhook relay)
+  // Automated Welcome Email (Cloudflare Email Service primary; Resend/webhook fallback)
   RESEND_API_KEY?: string;
   WELCOME_FROM_EMAIL?: string;
   WELCOME_EMAIL_WEBHOOK_URL?: string;
+  // Instant Ops Telegram Notification Webhook
+  OPS_NOTIFY_WEBHOOK_URL?: string;
 }
 
 interface SallaWebhookPayload {
@@ -228,7 +240,43 @@ async function sendWelcomeEmail(
     </div>
   </div>`;
 
-  // Option 1: Direct Resend API (recommended for Cloudflare Workers)
+  const textBody = [
+    `أهلاً ${merchant.merchant_name}،`,
+    `تم ربط متجرك ${merchant.store_name} بتطبيق مياشات (MeaChat) بنجاح.`,
+    ``,
+    `خطوات التفعيل السريع (3 دقائق):`,
+    `1. ادخل إلى لوحة تحكم مياشات: https://app.meachat.com/login`,
+    `2. اربط رقم واتساب الأعمال السحابي الرسمي عبر الربط المباشر.`,
+    `3. فعّل مسارات تأكيد الطلبات وتحديث الحالة واسترجاع السلات المتروكة.`,
+    ``,
+    `للدعم الفني المباشر: support@meachat.com`,
+  ].join("\n");
+
+  // Option 0: Native Cloudflare Email Service binding (primary, $0, official welcome@meachat.com)
+  if (env.EMAIL) {
+    try {
+      const fromAddr = env.WELCOME_FROM_EMAIL || "welcome@meachat.com";
+      const res = await env.EMAIL.send({
+        from: { email: fromAddr, name: "مياشات | MeaChat" },
+        to: merchant.merchant_email,
+        replyTo: "support@meachat.com",
+        subject,
+        html: htmlBody,
+        text: textBody,
+      });
+      return {
+        sent: true,
+        note: `Welcome email sent via Cloudflare Email to ${merchant.merchant_email}${res?.messageId ? ` (${res.messageId})` : ""}`,
+      };
+    } catch (e: any) {
+      // Fall through to Resend/webhook if configured, otherwise report error
+      if (!env.RESEND_API_KEY && !env.WELCOME_EMAIL_WEBHOOK_URL) {
+        return { sent: false, note: `Cloudflare Email error: ${String(e?.message || e).slice(0, 160)}` };
+      }
+    }
+  }
+
+  // Option 1: Direct Resend API (fallback)
   if (env.RESEND_API_KEY) {
     try {
       const r = await fetch("https://api.resend.com/emails", {
@@ -524,6 +572,27 @@ async function handleAuthorize(payload: SallaWebhookPayload, env: Env, origin: s
     await env.SALLA_KV.put("merchants:index", JSON.stringify(idx.slice(0, 100)));
   }
 
+  // Notify Ops Hub / Telegram immediately on new Salla store install
+  if (env.OPS_NOTIFY_WEBHOOK_URL) {
+    try {
+      await fetch(env.OPS_NOTIFY_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          channel: "salla",
+          event_type: "lead",
+          notify: true,
+          subscriber_id: merchantId,
+          subscriber_name: `${storeName} (${merchantName})`,
+          phone: merchantMobile || merchantEmail,
+          user_input: `تثبيت جديد لتطبيق مياشات على سلة: ${storeName} | ${storeDomain || "بدون رابط"} | إيميل: ${merchantEmail || "غير متوفر"} | إيميل الترحيب: ${welcome.sent ? "تم الإرسال ✓" : welcome.note}`,
+        }),
+      });
+    } catch {
+      // non-blocking
+    }
+  }
+
   return record;
 }
 
@@ -647,7 +716,8 @@ export default {
           order_created: Boolean(env.MEACHAT_ORDER_CREATED_WEBHOOK_URL || env.MEACHAT_ORDER_WEBHOOK_URL),
           order_status: Boolean(env.MEACHAT_ORDER_STATUS_WEBHOOK_URL || env.MEACHAT_ORDER_WEBHOOK_URL),
           abandoned_cart: Boolean(env.MEACHAT_ABANDONED_CART_WEBHOOK_URL),
-          welcome_email: Boolean(env.RESEND_API_KEY || env.WELCOME_EMAIL_WEBHOOK_URL),
+          welcome_email: Boolean(env.EMAIL || env.RESEND_API_KEY || env.WELCOME_EMAIL_WEBHOOK_URL),
+          ops_notify: Boolean(env.OPS_NOTIFY_WEBHOOK_URL),
         },
         endpoints: {
           webhook: `${url.origin}/webhook`,
@@ -730,6 +800,26 @@ export default {
       return json({ ok: true, event: eventName, merchant: merchantId, received_at: now });
     }
 
+    // Admin test endpoint for Welcome Email verification
+    if (request.method === "GET" && url.pathname === "/admin/test-welcome") {
+      if (env.ADMIN_VIEW_KEY && url.searchParams.get("key") !== env.ADMIN_VIEW_KEY) {
+        return json({ error: "forbidden" }, 403);
+      }
+      const to = (url.searchParams.get("to") || "").trim();
+      if (!to) return json({ ok: false, error: "missing_to_param" }, 400);
+      const res = await sendWelcomeEmail(
+        {
+          merchant_id: "192293927",
+          merchant_name: "تاجر سلة التجريبي",
+          merchant_email: to,
+          store_name: "متجر تجريبي",
+          store_domain: "https://demostore.salla.sa/dev-gys2sdt3bytc2ywc",
+        },
+        env
+      );
+      return json({ ok: res.sent, ...res });
+    }
+
     // Refresh stored merchant profile from Salla using existing access_token
     if (request.method === "GET" && url.pathname === "/admin/refresh-merchant") {
       if (env.ADMIN_VIEW_KEY && url.searchParams.get("key") !== env.ADMIN_VIEW_KEY) {
@@ -799,7 +889,7 @@ export default {
         order_created: Boolean(env.MEACHAT_ORDER_CREATED_WEBHOOK_URL || env.MEACHAT_ORDER_WEBHOOK_URL),
         order_status: Boolean(env.MEACHAT_ORDER_STATUS_WEBHOOK_URL || env.MEACHAT_ORDER_WEBHOOK_URL),
         abandoned_cart: Boolean(env.MEACHAT_ABANDONED_CART_WEBHOOK_URL),
-        welcome_email: Boolean(env.RESEND_API_KEY || env.WELCOME_EMAIL_WEBHOOK_URL),
+        welcome_email: Boolean(env.EMAIL || env.RESEND_API_KEY || env.WELCOME_EMAIL_WEBHOOK_URL),
       };
 
       if (url.pathname === "/dashboard") {

@@ -11,5 +11,10 @@
       "binding": "SALLA_KV",
       "id": "bb1cfe600819496585a2730b5682ed43"
     }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
   ]
 }
